@@ -8,11 +8,11 @@ be changed for any chain supported by Etherscan API V2.
 
 Reliability features:
 - adaptive range splitting with minimum child sizes and bounded pagination;
-- rate limiting, retries, and interruptible backoff;
+- shared rate limiting, server cooldowns, retries, and interruptible backoff;
 - explicit validation of API log entries to prevent silent data loss;
 - shutdown-safe workers, contiguous checkpointing, and atomic state writes;
 - persistent, deduplicated address output with append failure recovery;
-- safe resume checks for chain and output-file identity;
+- safe resume checks for chain, output path, and minimum saved address count;
 - configurable timeouts, progress reporting, and CLI options.
 
 Requirements:
@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import math
@@ -45,7 +46,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
-from urllib.parse import urlsplit
+from urllib.parse import quote, quote_plus, urlsplit
 
 import aiohttp
 from aiohttp import ClientSession, ClientTimeout, TCPConnector
@@ -236,8 +237,18 @@ class TokenBucket:
         self.capacity = float(burst)
         self.tokens = float(burst)
         self.updated_at = time.monotonic()
+        self.cooldown_until = 0.0
         self.lock = asyncio.Lock()
         self.shutdown = shutdown
+
+    def defer(self, delay: float) -> None:
+        """Apply server throttling to every worker sharing this limiter."""
+        deadline = time.monotonic() + delay
+        if deadline > self.cooldown_until:
+            self.cooldown_until = deadline
+            # Resume with one token, rather than a burst accumulated in cooldown.
+            self.tokens = 1.0
+            self.updated_at = deadline
 
     async def acquire(self) -> None:
         while True:
@@ -245,15 +256,18 @@ class TokenBucket:
 
             async with self.lock:
                 now = time.monotonic()
-                elapsed = max(0.0, now - self.updated_at)
-                self.tokens = min(self.capacity, self.tokens + elapsed * self.rate)
-                self.updated_at = now
+                if now < self.cooldown_until:
+                    wait = self.cooldown_until - now
+                else:
+                    elapsed = max(0.0, now - self.updated_at)
+                    self.tokens = min(self.capacity, self.tokens + elapsed * self.rate)
+                    self.updated_at = now
 
-                if self.tokens >= 1.0:
-                    self.tokens -= 1.0
-                    return
+                    if self.tokens >= 1.0:
+                        self.tokens -= 1.0
+                        return
 
-                wait = (1.0 - self.tokens) / self.rate
+                    wait = (1.0 - self.tokens) / self.rate
 
             await self.shutdown.wait_or_timeout(max(0.001, wait))
 
@@ -334,12 +348,14 @@ class CheckpointWriter:
         latest_at_start: int,
         scan_start: int,
         scan_target: int,
+        output_address_count: int = 0,
     ) -> None:
         self.cfg = cfg
         self.tracker = tracker
         self.latest_at_start = latest_at_start
         self.scan_start = scan_start
         self.scan_target = scan_target
+        self.output_address_count = output_address_count
 
         self.lock = asyncio.Lock()
         self.last_saved_block = tracker.last_contiguous_block
@@ -347,7 +363,7 @@ class CheckpointWriter:
 
     def _payload(self, last_block: int) -> dict[str, Any]:
         return {
-            "version": 6,
+            "version": 7,
             "chain_id": self.cfg.chain_id,
             "scan_start_block": self.scan_start,
             "scan_target_block": self.scan_target,
@@ -355,6 +371,7 @@ class CheckpointWriter:
             "latest_block_at_run": self.latest_at_start,
             "confirmations": self.cfg.confirmations,
             "output_file": str(self.cfg.output_file.resolve()),
+            "output_address_count": self.output_address_count,
             "updated_at": int(time.time()),
         }
 
@@ -380,6 +397,13 @@ class CheckpointWriter:
             save_state_atomic(self.cfg.state_file, self._payload(last_block))
             self.last_saved_block = last_block
             self.last_saved_at = now
+
+    def initialize(self) -> None:
+        """Persist the new scan's baseline even before its first completed range."""
+        if self.cfg.save_state:
+            save_state_atomic(self.cfg.state_file, self._payload(self.last_saved_block))
+            # Allow the first completed range to be saved immediately.
+            self.last_saved_at = float("-inf")
 
     async def force_current(self) -> None:
         await self.save(self.tracker.last_contiguous_block, force=True)
@@ -555,13 +579,11 @@ def load_state(path: Path) -> dict[str, Any]:
 
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        logger.warning("Ignoring unreadable state file %s: %s", path, exc)
-        return {}
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ScannerError(f"cannot read state file {path}: {exc}") from exc
 
     if not isinstance(value, dict):
-        logger.warning("Ignoring state file %s: top-level JSON is not an object", path)
-        return {}
+        raise ScannerError(f"invalid state file {path}: expected a JSON object")
 
     return value
 
@@ -576,7 +598,7 @@ def save_state_atomic(path: Path, payload: Mapping[str, Any]) -> None:
     _atomic_write_text(path, text)
 
 
-def retry_after_seconds(value: str | None, max_backoff: float) -> float | None:
+def retry_after_seconds(value: str | None) -> float | None:
     if not value:
         return None
 
@@ -588,9 +610,8 @@ def retry_after_seconds(value: str | None, max_backoff: float) -> float | None:
         seconds = -1.0
 
     if math.isfinite(seconds) and seconds >= 0:
-        return min(max_backoff, max(0.05, seconds))
-    if math.isinf(seconds) and seconds > 0:
-        return max_backoff
+        # A server-provided delay is a minimum, not a local backoff cap.
+        return max(0.05, seconds)
 
     try:
         dt = parsedate_to_datetime(value)
@@ -604,7 +625,7 @@ def retry_after_seconds(value: str | None, max_backoff: float) -> float | None:
         seconds = (dt - datetime.now(timezone.utc)).total_seconds()
     except (OverflowError, ValueError):
         return None
-    return min(max_backoff, max(0.05, seconds))
+    return max(0.05, seconds)
 
 
 def retry_delay(
@@ -612,29 +633,51 @@ def retry_delay(
     cfg: Config,
     retry_after: str | None = None,
 ) -> float:
-    explicit = retry_after_seconds(retry_after, cfg.max_backoff)
+    explicit = retry_after_seconds(retry_after)
     if explicit is not None:
         return explicit
 
-    ceiling = min(
-        cfg.max_backoff,
-        cfg.backoff_base * (2 ** max(0, attempt - 1)),
-    )
-    # Full jitter helps concurrent workers stop retrying in lockstep.
-    return random.uniform(0.05, max(0.05, ceiling))
+    try:
+        ceiling = min(cfg.max_backoff, math.ldexp(cfg.backoff_base, max(0, attempt - 1)))
+    except OverflowError:
+        ceiling = cfg.max_backoff
+    # Jitter helps concurrent workers stop retrying in lockstep.
+    return random.uniform(min(0.05, ceiling), ceiling)
+
+
+def redact_secret(text: str, secret: str) -> str:
+    if not secret:
+        return text
+    variants = sorted({secret, quote(secret, safe=""), quote_plus(secret)}, key=len, reverse=True)
+    pattern = "|".join(re.escape(value) for value in variants)
+    return re.sub(pattern, "[REDACTED]", text, flags=re.IGNORECASE)
 
 
 def stringify_api_message(data: Mapping[str, Any]) -> str:
+    # Successful log lists can contain megabytes of data; they are not errors.
     parts = []
-    for key in ("status", "message", "result"):
+    for key in ("status", "message", "result", "error"):
         value = data.get(key, "")
-        if isinstance(value, (dict, list)):
-            try:
-                value = json.dumps(value, ensure_ascii=False)
-            except (TypeError, ValueError):
-                value = repr(value)
-        parts.append(str(value))
+        if isinstance(value, str):
+            parts.append(value[:2000])
+        elif key == "error" and isinstance(value, dict):
+            parts.append(str(value)[:2000])
+        elif key == "status":
+            parts.append(str(value))
     return " | ".join(parts).lower()
+
+
+def is_no_records(data: Mapping[str, Any]) -> bool:
+    result = data.get("result")
+    message = str(data.get("message", "")).strip().lower()
+    return (
+        data.get("error") is None
+        and message in (*NO_RECORD_MARKERS, "notok", "ok", "")
+        and (
+            (isinstance(result, list) and not result and message in NO_RECORD_MARKERS)
+            or (isinstance(result, str) and result.strip().lower() in NO_RECORD_MARKERS)
+        )
+    )
 
 
 def contains_marker(text: str, markers: Sequence[str]) -> bool:
@@ -673,6 +716,7 @@ async def fetch_json(
         stats.requests += 1
 
         retry_after: str | None = None
+        throttled = False
 
         try:
             async with session.get(
@@ -680,60 +724,67 @@ async def fetch_json(
             ) as response:
                 retry_after = response.headers.get("Retry-After")
                 text = await response.text(errors="replace")
+                safe_text = redact_secret(text, cfg.api_key) if response.status >= 400 else ""
 
                 if 300 <= response.status < 400:
                     # The API key is sent in the query string. Never follow a
                     # redirect that could forward it to an unrelated host.
                     stats.api_errors += 1
                     raise ApiError(
-                        f"HTTP redirect {response.status} refused: "
-                        f"{response.headers.get('Location', '<no Location header>')}"
+                        f"HTTP redirect {response.status} refused"
                     )
 
                 elif response.status == 429:
                     stats.rate_limits += 1
-                    last_error = f"HTTP 429: {text[:300]}"
+                    throttled = True
+                    last_error = f"HTTP 429: {safe_text[:300]}"
 
                 elif response.status in (408, 425) or response.status >= 500:
-                    last_error = f"HTTP {response.status}: {text[:300]}"
+                    throttled = response.status == 503 and retry_after is not None
+                    last_error = f"HTTP {response.status}: {safe_text[:300]}"
 
                 elif response.status >= 400:
                     stats.api_errors += 1
-                    raise ApiError(f"HTTP {response.status}: {text[:800]}")
+                    raise ApiError(f"HTTP {response.status}: {safe_text[:800]}")
 
                 else:
                     try:
                         data = json.loads(text)
                     except json.JSONDecodeError as exc:
-                        last_error = f"invalid JSON: {exc}: {text[:300]}"
+                        last_error = f"invalid JSON: {exc}: {redact_secret(text[:1000], cfg.api_key)[:300]}"
                     else:
                         if not isinstance(data, dict):
                             last_error = (
                                 f"unexpected JSON type: {type(data).__name__}"
                             )
                         else:
-                            combined = stringify_api_message(data)
-
-                            if contains_marker(combined, NO_RECORD_MARKERS):
-                                return data
-
-                            if allow_split and contains_marker(combined, SPLIT_MARKERS):
-                                raise SplitRange(combined[:800])
-
-                            # Etherscan-style application error.
+                            # Only interpret error markers in actual error responses.
                             status = str(data.get("status", ""))
                             message = str(data.get("message", ""))
-
-                            if status == "0" or message.upper() == "NOTOK":
-                                if contains_marker(combined, TRANSIENT_MARKERS):
-                                    if "rate limit" in combined:
-                                        stats.rate_limits += 1
-                                    last_error = combined[:800]
-                                else:
+                            failed = (
+                                status == "0" or message.upper() == "NOTOK"
+                                or data.get("error") is not None
+                            )
+                            if not failed:
+                                if params.get("action") == "getLogs" and status != "1":
                                     stats.api_errors += 1
-                                    raise ApiError(combined[:800])
-                            else:
+                                    raise ApiError("getLogs response is missing a valid status")
                                 return data
+                            if params.get("action") == "getLogs" and is_no_records(data):
+                                return data
+
+                            combined = stringify_api_message(data)
+                            safe_message = redact_secret(combined, cfg.api_key)[:800]
+                            if allow_split and contains_marker(combined, SPLIT_MARKERS):
+                                raise SplitRange(safe_message)
+                            if contains_marker(combined, TRANSIENT_MARKERS):
+                                throttled = "rate limit" in combined or "too many requests" in combined
+                                if throttled:
+                                    stats.rate_limits += 1
+                                last_error = safe_message
+                            else:
+                                stats.api_errors += 1
+                                raise ApiError(safe_message)
 
         except SplitRange:
             raise
@@ -750,11 +801,13 @@ async def fetch_json(
             ConnectionResetError,
             TimeoutError,
         ) as exc:
-            last_error = f"{type(exc).__name__}: {exc}"
+            last_error = redact_secret(f"{type(exc).__name__}: {exc}", cfg.api_key)
 
+        delay = retry_delay(attempt, cfg, retry_after)
+        if throttled:
+            limiter.defer(delay)
         if attempt < cfg.retries:
             stats.retries += 1
-            delay = retry_delay(attempt, cfg, retry_after)
             logger.warning(
                 "Request failed (%s); retry %d/%d in %.2fs",
                 last_error,
@@ -791,12 +844,11 @@ async def latest_block(
 
     result = data.get("result")
     if not isinstance(result, str):
-        raise ApiError(f"invalid eth_blockNumber response: {data}")
+        raise ApiError("invalid eth_blockNumber response: expected a hexadecimal string")
 
-    try:
-        value = int(result, 16)
-    except ValueError as exc:
-        raise ApiError(f"invalid latest block value: {result!r}") from exc
+    if re.fullmatch(r"0[xX][0-9a-fA-F]+", result) is None:
+        raise ApiError("invalid latest block value: expected a hexadecimal quantity")
+    value = int(result, 16)
 
     if value < 0:
         raise ApiError(f"negative latest block value: {value}")
@@ -814,6 +866,8 @@ async def scan_topic(
     topic0: str,
 ) -> set[str]:
     contracts: set[str] = set()
+    page_fingerprints: set[bytes] = set()
+    can_split = item.size >= 2 * cfg.min_chunk_size
     page = 1
 
     while True:
@@ -834,29 +888,34 @@ async def scan_topic(
                 "page": page,
                 "offset": cfg.page_size,
             },
-            allow_split=item.size >= 2 * cfg.min_chunk_size,
+            allow_split=can_split,
         )
 
         result = data.get("result")
 
         if isinstance(result, str):
-            lowered = result.lower()
-            if contains_marker(lowered, NO_RECORD_MARKERS):
+            if is_no_records(data):
                 break
             raise ApiError(
                 f"invalid string getLogs result for "
-                f"{item.start}-{item.end}, page {page}: {result[:800]}"
+                f"{item.start}-{item.end}, page {page}: {redact_secret(result, cfg.api_key)[:800]}"
             )
 
         if not isinstance(result, list):
             raise ApiError(
                 f"invalid getLogs response for "
-                f"{item.start}-{item.end}, page {page}: {data}"
+                f"{item.start}-{item.end}, page {page}: expected a list"
             )
 
         stats.pages += 1
         stats.logs_seen += len(result)
+        if len(result) > cfg.page_size:
+            message = f"getLogs returned more than {cfg.page_size} entries for {item}, page {page}"
+            raise SplitRange(message) if can_split else ApiError(message)
 
+        # Detect a server ignoring the requested page (including reordered repeats).
+        # Fingerprints are bounded by the configured page ceiling, not log count.
+        fingerprints = []
         for index, entry in enumerate(result):
             if not isinstance(entry, dict):
                 raise ApiError(
@@ -869,7 +928,38 @@ async def scan_topic(
                     f"invalid log address at entry {index} in "
                     f"{item.start}-{item.end}, page {page}"
                 )
+            if "blockNumber" in entry:
+                raw_block = entry["blockNumber"]
+                try:
+                    if type(raw_block) is int:
+                        block = raw_block
+                    elif isinstance(raw_block, str):
+                        block = int(raw_block, 16 if raw_block.lower().startswith("0x") else 10)
+                    else:
+                        raise ValueError("invalid block type")
+                except ValueError as exc:
+                    raise ApiError(f"invalid log block at entry {index} in {item}, page {page}") from exc
+                if not item.start <= block <= item.end:
+                    raise ApiError(f"out-of-range log block {block} in {item}, page {page}")
+            if "topics" in entry:
+                topics = entry["topics"]
+                if (not isinstance(topics, list) or not topics or
+                        not isinstance(topics[0], str) or topics[0].lower() != topic0.lower()):
+                    raise ApiError(f"unexpected log topic at entry {index} in {item}, page {page}")
             contracts.add(address)
+            if len(result) == cfg.page_size or page > 1:
+                fingerprints.append(json.dumps(entry, sort_keys=True, separators=(",", ":")))
+
+        if fingerprints:
+            digest = hashlib.sha256()
+            for fingerprint in sorted(fingerprints):
+                digest.update(fingerprint.encode("utf-8"))
+                digest.update(b"\n")
+            page_digest = digest.digest()
+            if page_digest in page_fingerprints:
+                message = f"repeated getLogs page for {item}, page {page}"
+                raise SplitRange(message) if can_split else ApiError(message)
+            page_fingerprints.add(page_digest)
 
         if len(result) < cfg.page_size:
             break
@@ -985,7 +1075,7 @@ async def run_workers(
     requested. They keep consuming queued items and call task_done(), but skip
     unstarted work. Therefore queue.join() cannot be stranded by shutdown.
     """
-    queue: asyncio.Queue[WorkItem] = asyncio.Queue()
+    queue: asyncio.PriorityQueue[WorkItem] = asyncio.PriorityQueue()
 
     for item in ranges:
         queue.put_nowait(item)
@@ -994,7 +1084,6 @@ async def run_workers(
     discovery_lock = asyncio.Lock()
 
     fatal_errors: list[str] = []
-    first_fatal = asyncio.Event()
 
     last_progress_log = time.monotonic()
     progress_lock = asyncio.Lock()
@@ -1082,9 +1171,6 @@ async def run_workers(
                 # the same newly discovered address.
                 async with discovery_lock:
                     new_now = found - existing - discovered
-                    discovered.update(found)
-                    stats.contracts_seen = len(discovered)
-
                     if new_now:
                         written = append_addresses(
                             cfg.output_file,
@@ -1092,6 +1178,9 @@ async def run_workers(
                             fsync=cfg.fsync_output,
                         )
                         stats.new_contracts_written += written
+                        checkpoint.output_address_count += written
+                    discovered.update(found)
+                    stats.contracts_seen = len(discovered)
 
                 last_block = await tracker.mark_done(item)
                 stats.ranges_completed += 1
@@ -1117,8 +1206,7 @@ async def run_workers(
                 logger.error("%s", message)
                 fatal_errors.append(message)
 
-                if not first_fatal.is_set():
-                    first_fatal.set()
+                if not shutdown.event.is_set():
                     shutdown.request("fatal worker error")
 
                 # Continue looping to drain work items deterministically.
@@ -1310,6 +1398,7 @@ def parse_args() -> Config:
         "--max-backoff",
         type=_positive_float,
         default=os.getenv("MAX_BACKOFF", "60"),
+        help="cap local retry backoff (server Retry-After takes precedence)",
     )
 
     parser.add_argument(
@@ -1327,7 +1416,7 @@ def parse_args() -> Config:
     parser.add_argument(
         "--resume",
         action="store_true",
-        help="continue from last_scanned_block + 1 in the state file",
+        help="continue from last_scanned_block + 1; requires valid state and output files",
     )
     parser.add_argument(
         "--no-state",
@@ -1476,11 +1565,15 @@ def resolve_resume_start(
     cfg: Config,
     state: Mapping[str, Any],
     to_block: int,
+    *,
+    output_address_count: int | None = None,
 ) -> int:
     if cfg.from_block is not None:
         return cfg.from_block
 
     if cfg.resume:
+        if not state:
+            raise ScannerError("--resume requires a valid state file; specify --from-block or omit --resume for a new scan")
         state_chain = state.get("chain_id")
         if state_chain is not None and (
             type(state_chain) is not int or state_chain != cfg.chain_id
@@ -1492,6 +1585,35 @@ def resolve_resume_start(
 
         last_scanned = state.get("last_scanned_block")
         if type(last_scanned) is int and last_scanned >= -1:
+            if not cfg.output_file.is_file():
+                raise ScannerError(
+                    f"resume output is missing or not a file: {cfg.output_file}; "
+                    "restore it or start an explicit new scan"
+                )
+            expected_count = state.get("output_address_count")
+            if expected_count is not None:
+                if type(expected_count) is not int or expected_count < 0:
+                    raise ScannerError("invalid output_address_count in state file")
+                actual_count = (
+                    len(load_addresses(cfg.output_file))
+                    if output_address_count is None else output_address_count
+                )
+                if actual_count < expected_count:
+                    raise ScannerError(
+                        f"resume output has {actual_count} unique addresses, but state "
+                        f"requires at least {expected_count}; restore output or rescan"
+                    )
+            state_start = state.get("scan_start_block")
+            state_target = state.get("scan_target_block")
+            if state_start is not None and (
+                type(state_start) is not int or state_start < 0 or last_scanned < state_start - 1
+            ):
+                raise ScannerError("invalid scan_start_block in state file")
+            if state_target is not None and (
+                type(state_target) is not int or state_target < 0 or last_scanned > state_target
+                or (state_start is not None and state_target < state_start)
+            ):
+                raise ScannerError("invalid scan_target_block in state file")
             state_output = state.get("output_file")
             if state_output:
                 try:
@@ -1512,10 +1634,7 @@ def resolve_resume_start(
 
             return last_scanned + 1
 
-        logger.warning(
-            "--resume requested but state contains no valid "
-            "last_scanned_block; falling back to --blocks window"
-        )
+        raise ScannerError("state contains no valid last_scanned_block; refusing an implicit rescan")
 
     return max(0, to_block - cfg.blocks + 1)
 
@@ -1527,9 +1646,6 @@ async def async_main(cfg: Config) -> int:
     stats = Stats(started_at=time.perf_counter())
 
     existing = load_addresses(cfg.output_file)
-
-    if cfg.rewrite_output and cfg.output_file.exists():
-        write_addresses_atomic(cfg.output_file, existing)
 
     timeout = ClientTimeout(
         total=cfg.timeout_total,
@@ -1545,7 +1661,7 @@ async def async_main(cfg: Config) -> int:
 
     headers = {
         "Accept": "application/json",
-        "User-Agent": "erc1155-etherscan-v2-scanner/6.1",
+        "User-Agent": "erc1155-etherscan-v2-scanner/6.2",
     }
 
     tracker: ProgressTracker | None = None
@@ -1585,8 +1701,8 @@ async def async_main(cfg: Config) -> int:
             )
             to_block = chain_head
 
-        state = load_state(cfg.state_file) if cfg.resume else {}
-        from_block = resolve_resume_start(cfg, state, to_block)
+        state = load_state(cfg.state_file) if cfg.resume and cfg.from_block is None else {}
+        from_block = resolve_resume_start(cfg, state, to_block, output_address_count=len(existing))
 
         if from_block > to_block:
             logger.info(
@@ -1595,6 +1711,12 @@ async def async_main(cfg: Config) -> int:
                 to_block,
             )
             return 0
+
+        # Do not change output or state until the requested range and resume
+        # metadata are validated. Even a scan with zero events needs an output
+        # file so its checkpoint can be resumed safely.
+        if cfg.rewrite_output or not cfg.output_file.exists():
+            write_addresses_atomic(cfg.output_file, existing)
 
         ranges = initial_ranges(
             from_block,
@@ -1609,7 +1731,10 @@ async def async_main(cfg: Config) -> int:
             latest_at_start=chain_head,
             scan_start=from_block,
             scan_target=to_block,
+            output_address_count=len(existing),
         )
+
+        checkpoint.initialize()
 
         logger.info(
             "Scanning chain=%d blocks=%d-%d (%d blocks) | "
@@ -1646,11 +1771,8 @@ async def async_main(cfg: Config) -> int:
 
     all_addresses = existing | discovered
 
-    if cfg.rewrite_output:
-        write_addresses_atomic(
-            cfg.output_file,
-            all_addresses,
-        )
+    if cfg.rewrite_output and not errors:
+        write_addresses_atomic(cfg.output_file, all_addresses)
 
     complete = tracker.last_contiguous_block >= to_block
 
