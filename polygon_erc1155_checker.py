@@ -45,7 +45,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 from urllib.parse import quote, quote_plus, urlsplit
 
 import aiohttp
@@ -86,6 +86,7 @@ SPLIT_MARKERS = (
     "too many records",
     "response size exceeded",
     "please select a smaller result dataset",
+    "too many results",
 )
 
 logger = logging.getLogger("erc1155_scanner")
@@ -303,32 +304,40 @@ class ProgressTracker:
                     f"contiguous progress through {self.next_block - 1}"
                 )
 
-            previous = self.completed.get(item.start)
-            if previous is not None:
-                if previous == item.end:
+            start, end = item.start, item.end
+            index = bisect_left(self.completed_starts, start)
+            if index and self.completed[self.completed_starts[index - 1]] >= start:
+                earlier = self.completed[self.completed_starts[index - 1]]
+                if end <= earlier:
                     return self.next_block - 1
-                raise ScannerError(
-                    f"conflicting completed ranges at {item.start}: "
-                    f"{previous} vs {item.end}"
-                )
-
-            # Check only adjacent completed intervals, avoiding an O(n) scan
-            # for every item when many later ranges finish ahead of a gap.
-            index = bisect_left(self.completed_starts, item.start)
-            if index and self.completed[self.completed_starts[index - 1]] >= item.start:
                 raise ScannerError(f"completed range {item} overlaps an earlier range")
-            if index < len(self.completed_starts) and item.end >= self.completed_starts[index]:
-                raise ScannerError(f"completed range {item} overlaps a later range")
+            if index < len(self.completed_starts):
+                later_start = self.completed_starts[index]
+                if end >= later_start:
+                    if start == later_start and end <= self.completed[later_start]:
+                        return self.next_block - 1
+                    raise ScannerError(f"completed range {item} overlaps a later range")
 
-            self.completed[item.start] = item.end
-            self.completed_starts.insert(index, item.start)
+            # Coalesce adjacent finished intervals so a slow early range
+            # cannot cause unbounded checkpoint bookkeeping for later blocks.
+            if index:
+                earlier_start = self.completed_starts[index - 1]
+                if self.completed[earlier_start] + 1 == start:
+                    start = earlier_start
+                    del self.completed[earlier_start]
+                    self.completed_starts.pop(index - 1)
+                    index -= 1
+            if index < len(self.completed_starts):
+                later_start = self.completed_starts[index]
+                if end + 1 == later_start:
+                    end = self.completed.pop(later_start)
+                    self.completed_starts.pop(index)
 
-            advanced = 0
-            while (end := self.completed.pop(self.next_block, None)) is not None:
+            if start == self.next_block:
                 self.next_block = end + 1
-                advanced += 1
-            if advanced:
-                del self.completed_starts[:advanced]
+            else:
+                self.completed[start] = end
+                self.completed_starts.insert(index, start)
 
             return self.next_block - 1
 
@@ -618,6 +627,8 @@ def retry_after_seconds(value: str | None) -> float | None:
     except (TypeError, ValueError, OverflowError):
         return None
 
+    if dt is None:
+        return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
 
@@ -713,6 +724,7 @@ async def fetch_json(
     for attempt in range(1, cfg.retries + 1):
         shutdown.raise_if_requested()
         await limiter.acquire()
+        shutdown.raise_if_requested()
         stats.requests += 1
 
         retry_after: str | None = None
@@ -723,8 +735,13 @@ async def fetch_json(
                 cfg.api_url, params=query, allow_redirects=False
             ) as response:
                 retry_after = response.headers.get("Retry-After")
-                text = await response.text(errors="replace")
-                safe_text = redact_secret(text, cfg.api_key) if response.status >= 400 else ""
+                # Decode explicitly: malformed text or unknown declared encodings
+                # must not turn a retryable payload into an unhandled exception.
+                body = await response.read()
+                safe_text = (
+                    redact_secret(body.decode("utf-8-sig", errors="replace"), cfg.api_key)
+                    if response.status >= 400 else ""
+                )
 
                 if 300 <= response.status < 400:
                     # The API key is sent in the query string. Never follow a
@@ -749,9 +766,15 @@ async def fetch_json(
 
                 else:
                     try:
-                        data = json.loads(text)
-                    except json.JSONDecodeError as exc:
-                        last_error = f"invalid JSON: {exc}: {redact_secret(text[:1000], cfg.api_key)[:300]}"
+                        data = json.loads(body)
+                    except (UnicodeError, ValueError, RecursionError) as exc:
+                        # JSON errors can themselves contain payload text in
+                        # unusual cases; redact the entire diagnostic.
+                        last_error = redact_secret(
+                            f"invalid JSON: {exc}: "
+                            f"{body[:1000].decode('utf-8-sig', errors='replace')}",
+                            cfg.api_key,
+                        )[:500]
                     else:
                         if not isinstance(data, dict):
                             last_error = (
@@ -759,8 +782,8 @@ async def fetch_json(
                             )
                         else:
                             # Only interpret error markers in actual error responses.
-                            status = str(data.get("status", ""))
-                            message = str(data.get("message", ""))
+                            status = str(data.get("status", "")).strip()
+                            message = str(data.get("message", "")).strip()
                             failed = (
                                 status == "0" or message.upper() == "NOTOK"
                                 or data.get("error") is not None
@@ -775,9 +798,10 @@ async def fetch_json(
 
                             combined = stringify_api_message(data)
                             safe_message = redact_secret(combined, cfg.api_key)[:800]
-                            if allow_split and contains_marker(combined, SPLIT_MARKERS):
+                            split_requested = contains_marker(combined, SPLIT_MARKERS)
+                            if allow_split and split_requested:
                                 raise SplitRange(safe_message)
-                            if contains_marker(combined, TRANSIENT_MARKERS):
+                            if split_requested or contains_marker(combined, TRANSIENT_MARKERS):
                                 throttled = "rate limit" in combined or "too many requests" in combined
                                 if throttled:
                                     stats.rate_limits += 1
@@ -856,6 +880,21 @@ async def latest_block(
     return value
 
 
+def parse_log_quantity(value: Any, *, allow_empty_hex: bool = False) -> int:
+    """Parse nonnegative decimal or hexadecimal Etherscan log quantities."""
+    if type(value) is int:
+        number = value
+    elif isinstance(value, str):
+        if allow_empty_hex and value.lower() == "0x":
+            return 0
+        number = int(value, 16 if value.lower().startswith("0x") else 10)
+    else:
+        raise ValueError("invalid log quantity type")
+    if number < 0:
+        raise ValueError("negative log quantity")
+    return number
+
+
 async def scan_topic(
     session: ClientSession,
     limiter: TokenBucket,
@@ -867,6 +906,9 @@ async def scan_topic(
 ) -> set[str]:
     contracts: set[str] = set()
     page_fingerprints: set[bytes] = set()
+    # Canonical block/log-index pairs identify individual logs even when a
+    # server returns overlapping (rather than entirely repeated) pages.
+    seen_log_ids: set[tuple[int, int]] = set()
     can_split = item.size >= 2 * cfg.min_chunk_size
     page = 1
 
@@ -915,7 +957,7 @@ async def scan_topic(
 
         # Detect a server ignoring the requested page (including reordered repeats).
         # Fingerprints are bounded by the configured page ceiling, not log count.
-        fingerprints = []
+        all_identified = True
         for index, entry in enumerate(result):
             if not isinstance(entry, dict):
                 raise ApiError(
@@ -928,15 +970,11 @@ async def scan_topic(
                     f"invalid log address at entry {index} in "
                     f"{item.start}-{item.end}, page {page}"
                 )
+            block: int | None = None
             if "blockNumber" in entry:
                 raw_block = entry["blockNumber"]
                 try:
-                    if type(raw_block) is int:
-                        block = raw_block
-                    elif isinstance(raw_block, str):
-                        block = int(raw_block, 16 if raw_block.lower().startswith("0x") else 10)
-                    else:
-                        raise ValueError("invalid block type")
+                    block = parse_log_quantity(raw_block)
                 except ValueError as exc:
                     raise ApiError(f"invalid log block at entry {index} in {item}, page {page}") from exc
                 if not item.start <= block <= item.end:
@@ -946,13 +984,34 @@ async def scan_topic(
                 if (not isinstance(topics, list) or not topics or
                         not isinstance(topics[0], str) or topics[0].lower() != topic0.lower()):
                     raise ApiError(f"unexpected log topic at entry {index} in {item}, page {page}")
-            contracts.add(address)
-            if len(result) == cfg.page_size or page > 1:
-                fingerprints.append(json.dumps(entry, sort_keys=True, separators=(",", ":")))
+            if entry.get("removed") is True:
+                raise ApiError(f"removed log at entry {index} in {item}, page {page}")
+            if block is not None and "logIndex" in entry:
+                raw_index = entry["logIndex"]
+                try:
+                    # Some Etherscan-compatible responses encode zero as 0x.
+                    log_index = parse_log_quantity(raw_index, allow_empty_hex=True)
+                except ValueError as exc:
+                    raise ApiError(f"invalid log index at entry {index} in {item}, page {page}") from exc
+                log_id = (block, log_index)
+                if log_id in seen_log_ids:
+                    message = f"duplicate log identity {log_id} for {item}, page {page}"
+                    raise SplitRange(message) if can_split else ApiError(message)
+                seen_log_ids.add(log_id)
+            else:
+                all_identified = False
 
-        if fingerprints:
+            contracts.add(address)
+
+        if not all_identified and (len(result) == cfg.page_size or page > 1):
+            # Compatible API endpoints may omit block/index metadata. Retain
+            # whole-page replay detection for those responses.
+            fingerprints = sorted(
+                json.dumps(entry, sort_keys=True, separators=(",", ":"))
+                for entry in result
+            )
             digest = hashlib.sha256()
-            for fingerprint in sorted(fingerprints):
+            for fingerprint in fingerprints:
                 digest.update(fingerprint.encode("utf-8"))
                 digest.update(b"\n")
             page_digest = digest.digest()
@@ -1044,16 +1103,16 @@ def split_item(item: WorkItem, min_size: int = 1) -> tuple[WorkItem, WorkItem]:
     return left, right
 
 
-def initial_ranges(start: int, end: int, size: int) -> list[WorkItem]:
+def initial_ranges(start: int, end: int, size: int) -> Iterator[WorkItem]:
     if start < 0 or end < start or size <= 0:
         raise ValueError(
             f"invalid initial range arguments: start={start}, end={end}, size={size}"
         )
 
-    return [
+    return (
         WorkItem(pos, min(end, pos + size - 1))
         for pos in range(start, end + 1, size)
-    ]
+    )
 
 
 async def run_workers(
@@ -1062,45 +1121,38 @@ async def run_workers(
     cfg: Config,
     stats: Stats,
     shutdown: ShutdownController,
-    ranges: Sequence[WorkItem],
+    ranges: Iterable[WorkItem],
     existing: set[str],
     tracker: ProgressTracker,
     checkpoint: CheckpointWriter,
 ) -> tuple[set[str], list[str]]:
-    """
-    Run a fixed-size worker pool.
+    """Scan lazily supplied ranges in a fixed, priority-based worker pool.
 
-    Important invariant:
-    workers never terminate early merely because cooperative shutdown was
-    requested. They keep consuming queued items and call task_done(), but skip
-    unstarted work. Therefore queue.join() cannot be stranded by shutdown.
+    Keep only a small lookahead of initial ranges in the queue, while allowing
+    idle workers to process split children from dense ranges. Refill before
+    task_done() so queue.join() cannot return while unclaimed roots remain.
     """
+    remaining = iter(ranges)
     queue: asyncio.PriorityQueue[WorkItem] = asyncio.PriorityQueue()
+    exhausted = False
 
-    for item in ranges:
-        queue.put_nowait(item)
+    def refill() -> None:
+        nonlocal exhausted
+        while not exhausted and not shutdown.event.is_set() and queue.qsize() < cfg.concurrency:
+            item = next(remaining, None)
+            if item is None:
+                exhausted = True
+                break
+            queue.put_nowait(item)
 
+    refill()
     discovered: set[str] = set()
     discovery_lock = asyncio.Lock()
-
     fatal_errors: list[str] = []
 
-    last_progress_log = time.monotonic()
-    progress_lock = asyncio.Lock()
-
-    async def maybe_log_progress() -> None:
-        nonlocal last_progress_log
-
-        now = time.monotonic()
-        if now - last_progress_log < cfg.progress_interval:
-            return
-
-        async with progress_lock:
-            now = time.monotonic()
-            if now - last_progress_log < cfg.progress_interval:
-                return
-
-            last_progress_log = now
+    async def report_progress() -> None:
+        while True:
+            await asyncio.sleep(cfg.progress_interval)
             logger.info(
                 "Progress | ranges=%d | blocks=%d | contiguous=%d | "
                 "queue=%d | logs=%d | contracts=%d | req=%.2f/s | blocks=%.1f/s",
@@ -1117,65 +1169,39 @@ async def run_workers(
     async def worker(worker_id: int) -> None:
         while True:
             item = await queue.get()
-
             try:
-                # After shutdown/fatal error, drain queued work without marking
-                # it complete. This is what makes queue.join() deterministic.
                 if shutdown.event.is_set():
                     continue
 
                 try:
                     found = await scan_item(
-                        session,
-                        limiter,
-                        cfg,
-                        stats,
-                        shutdown,
-                        item,
+                        session, limiter, cfg, stats, shutdown, item,
                     )
-
                 except SplitRange as exc:
-                    if item.size <= cfg.min_chunk_size:
-                        # This branch should normally be unreachable because
-                        # scan_topic disables immediate split responses at the
-                        # minimum size and retries them. Keep it defensive.
-                        raise ApiError(
-                            f"minimum-size range {item.start}-{item.end} "
-                            f"still requested a split: {exc}"
-                        ) from exc
-
                     try:
                         left, right = split_item(item, cfg.min_chunk_size)
                     except ValueError as split_exc:
                         raise ApiError(
                             f"cannot split {item.start}-{item.end} while "
-                            f"respecting min chunk {cfg.min_chunk_size}: {split_exc}"
+                            f"respecting min chunk {cfg.min_chunk_size}: {exc}"
                         ) from split_exc
 
                     stats.ranges_split += 1
                     logger.info(
                         "Splitting dense range %d-%d -> %d-%d + %d-%d",
-                        item.start,
-                        item.end,
-                        left.start,
-                        left.end,
-                        right.start,
-                        right.end,
+                        item.start, item.end,
+                        left.start, left.end, right.start, right.end,
                     )
-
                     queue.put_nowait(left)
                     queue.put_nowait(right)
                     continue
 
-                # Serialize output discovery/update so no two workers can append
-                # the same newly discovered address.
+                # Persist addresses before advancing the contiguous checkpoint.
                 async with discovery_lock:
                     new_now = found - existing - discovered
                     if new_now:
                         written = append_addresses(
-                            cfg.output_file,
-                            new_now,
-                            fsync=cfg.fsync_output,
+                            cfg.output_file, new_now, fsync=cfg.fsync_output,
                         )
                         stats.new_contracts_written += written
                         checkpoint.output_address_count += written
@@ -1185,65 +1211,55 @@ async def run_workers(
                 last_block = await tracker.mark_done(item)
                 stats.ranges_completed += 1
                 stats.blocks_completed += item.size
-
                 await checkpoint.save(last_block)
-                await maybe_log_progress()
 
             except ShutdownRequested:
-                # Cooperative shutdown is not a fatal worker failure.
-                # Do not re-raise; the loop must continue draining the queue.
                 continue
-
             except asyncio.CancelledError:
-                # asyncio task cancellation is reserved for supervisor teardown.
                 raise
-
             except Exception as exc:
-                message = (
+                message = redact_secret(
                     f"worker {worker_id}, range {item.start}-{item.end}: "
-                    f"{type(exc).__name__}: {exc}"
+                    f"{type(exc).__name__}: {exc}",
+                    cfg.api_key,
                 )
                 logger.error("%s", message)
                 fatal_errors.append(message)
-
-                if not shutdown.event.is_set():
-                    shutdown.request("fatal worker error")
-
-                # Continue looping to drain work items deterministically.
-
+                shutdown.request("fatal worker error")
             finally:
-                queue.task_done()
+                # The remaining queue is small and can be discarded promptly
+                # on shutdown. Do not fetch any more initial ranges.
+                try:
+                    refill()
+                except Exception as exc:
+                    message = redact_secret(
+                        f"unable to schedule range: {type(exc).__name__}: {exc}",
+                        cfg.api_key,
+                    )
+                    fatal_errors.append(message)
+                    logger.error("%s", message)
+                    shutdown.request("fatal scheduling error")
+                finally:
+                    queue.task_done()
 
     workers = [
-        asyncio.create_task(
-            worker(index + 1),
-            name=f"scanner-worker-{index + 1}",
-        )
+        asyncio.create_task(worker(index + 1), name=f"scanner-worker-{index + 1}")
         for index in range(cfg.concurrency)
     ]
+    reporter = asyncio.create_task(report_progress(), name="scanner-progress")
 
     try:
         await queue.join()
     except asyncio.CancelledError:
-        shutdown.request("supervisor cancelled")
+        shutdown.request("supervisor interrupted")
+        raise
+    finally:
         for task in workers:
             task.cancel()
-        await asyncio.gather(*workers, return_exceptions=True)
-        with contextlib.suppress(Exception):
-            await checkpoint.force_current()
-        raise
-
-    # The queue is empty and every queued item has task_done() accounted for.
-    # Workers are currently waiting on queue.get(), so cancellation is the
-    # cleanest deterministic teardown.
-    for task in workers:
-        task.cancel()
-
-    await asyncio.gather(*workers, return_exceptions=True)
-
-    # Force persistence of any contiguous progress that was intentionally
-    # throttled during the run.
-    await checkpoint.force_current()
+        reporter.cancel()
+        await asyncio.gather(*workers, reporter, return_exceptions=True)
+        # Also persist completed work when the supervisor itself is cancelled.
+        await checkpoint.force_current()
 
     return discovered, fatal_errors
 
@@ -1464,7 +1480,12 @@ def parse_args() -> Config:
             "or pass --api-key"
         )
 
-    parsed_api_url = urlsplit(api_url)
+    try:
+        parsed_api_url = urlsplit(api_url)
+        # Accessing port also validates malformed or out-of-range ports.
+        _ = parsed_api_url.port
+    except ValueError:
+        parser.error("--api-url is not a valid HTTP(S) URL")
     if (
         parsed_api_url.scheme not in {"https", "http"}
         or not parsed_api_url.hostname
@@ -1496,14 +1517,14 @@ def parse_args() -> Config:
             "--chunk-size must equal --min-chunk-size or be at least twice as large"
         )
 
-    output_path = Path(args.output)
-    state_path = Path(args.state)
     try:
-        same_path = output_path.resolve() == state_path.resolve()
+        output_path = Path(args.output).expanduser().resolve()
+        state_path = Path(args.state).expanduser().resolve()
+        same_path = output_path == state_path
         if not same_path and output_path.exists() and state_path.exists():
             same_path = output_path.samefile(state_path)
-    except OSError:
-        same_path = output_path == state_path
+    except (OSError, RuntimeError) as exc:
+        parser.error(f"cannot resolve output/state paths: {exc}")
     if same_path:
         parser.error("--output and --state must refer to different files")
 
@@ -1522,8 +1543,8 @@ def parse_args() -> Config:
         api_url=api_url,
         chain_id=args.chain_id,
 
-        output_file=Path(args.output),
-        state_file=Path(args.state),
+        output_file=output_path,
+        state_file=state_path,
 
         blocks=args.blocks,
         from_block=args.from_block,
@@ -1661,7 +1682,7 @@ async def async_main(cfg: Config) -> int:
 
     headers = {
         "Accept": "application/json",
-        "User-Agent": "erc1155-etherscan-v2-scanner/6.2",
+        "User-Agent": "erc1155-etherscan-v2-scanner/6.3",
     }
 
     tracker: ProgressTracker | None = None
@@ -1688,8 +1709,12 @@ async def async_main(cfg: Config) -> int:
             shutdown,
         )
 
+        shutdown.raise_if_requested()
         if cfg.to_block == "latest":
-            to_block = max(0, chain_head - cfg.confirmations)
+            to_block = chain_head - cfg.confirmations
+            if to_block < 0:
+                logger.info("Nothing to scan: chain head is below requested confirmations")
+                return 0
         else:
             to_block = int(cfg.to_block)
 
@@ -1744,7 +1769,7 @@ async def async_main(cfg: Config) -> int:
             from_block,
             to_block,
             to_block - from_block + 1,
-            len(ranges),
+            (to_block - from_block + cfg.chunk_size) // cfg.chunk_size,
             cfg.chunk_size,
             cfg.min_chunk_size,
             cfg.concurrency,
